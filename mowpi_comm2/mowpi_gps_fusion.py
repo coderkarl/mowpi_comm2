@@ -9,12 +9,12 @@ from nav_msgs.msg import Odometry
 from std_msgs.msg import Int16, Float32
 from sensor_msgs.msg import Imu
 
-import zumo_serial_comm.transformations as transformations# for euler to quat
+import mowpi_comm2.transformations as transformations# for euler to quat
 from tf2_ros.transform_broadcaster import TransformBroadcaster
 from geometry_msgs.msg import TransformStamped
 
 from my_interfaces.msg import OdomInputs
-from ublox_msgs.msg import NavRELPOSNED
+#from ublox_msgs.msg import NavRELPOSNED
 from sensor_msgs.msg import NavSatFix
 
 import serial
@@ -88,8 +88,8 @@ class GPSFusion(Node):
         self.time_sum = 0.
         self.vx = 0.
 
-        self.bot_deg_prev = 0.
-        self.micro_bot_deg = 0.
+        self.bot_deg_prev = 90.
+        self.micro_bot_deg = 90.
         self.botx = 0.
         self.boty = 0.
         
