@@ -14,11 +14,15 @@ from tf2_ros.transform_broadcaster import TransformBroadcaster
 from geometry_msgs.msg import TransformStamped
 
 from my_interfaces.msg import OdomInputs
+from my_interfaces.srv import SetInt
 
 import serial
 import sys
 import numpy as np
 import time
+
+from functools import partial #allows more arguments to a callback
+from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
 
 class ReadLine:
     def __init__(self, s):
@@ -31,6 +35,7 @@ class ReadLine:
             r = self.buf[:i+1]
             self.buf = self.buf[i+1:]
             return r
+        count = 0
         while True:
             i = max(1, min(2048, self.s.in_waiting))
             data = self.s.read(i)
@@ -41,6 +46,9 @@ class ReadLine:
                 return r
             else:
                 self.buf.extend(data)
+            count += 1
+            if count > 100:
+                return []
 
 class MicroSerial():
 
@@ -75,16 +83,20 @@ class Controller():
 
     def write_speed_curv(self, speed_in, curv_in):
         #  A1/1/<speed_byte> <curv_byte>
+        if np.isnan(speed_in) or np.isnan(curv_in):
+            speed_in = 0
+            curv_in = 0
         self.speed = speed_in # m/s
         self.curv = curv_in # rad/sec
         #print('speed, curv', speed_in, curv_in)
+        
         raw_speed = int(speed_in*100.0)+120
         raw_omega = int(curv_in*180.0/pi)+120
         speed_byte = bytes([ raw_speed & 0xff]) #-120 to 120 cm/sec
         curv_byte = bytes([ (raw_omega) & 0xff]) # -120 to 120 deg/sec
         #print('speed_byte, curv_byte', speed_byte, curv_byte)
         
-        self.ard.safe_write('A1/1/' + str(raw_speed) + '/' + str(raw_omega) + '/')
+        self.micro.safe_write('A1/1/' + str(raw_speed) + '/' + str(raw_omega) + '/')
         return
 
 class MicroBridge(Node):
@@ -96,7 +108,12 @@ class MicroBridge(Node):
         self.imu_sub = self.create_subscription(Imu, "imu", self.imu_callback, 2)
         self.yawkf_sub = self.create_subscription(Float32, "yawkf_deg", self.yawkf_callback, 2)
         
-        self.odom_pub = self.create_publisher(Odometry, "odom", 5)
+        odom_qos = QoSProfile(
+            reliability=QoSReliabilityPolicy.RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
+            history=QoSHistoryPolicy.RMW_QOS_POLICY_HISTORY_KEEP_LAST,
+            depth=5
+        )
+        self.odom_pub = self.create_publisher(Odometry, "odom_raw", qos_profile = odom_qos)
         self.odomIn_pub = self.create_publisher(OdomInputs, "odomInputs",5)
 
         self.odom_broadcaster = TransformBroadcaster(self)
@@ -132,7 +149,11 @@ class MicroBridge(Node):
         
         self.dist_sum = 0
         self.time_sum = 0
-        self.vx = 0
+        self.vx = 0.0
+        self.stopped_db_limit = 10
+        self.stopped_speed = 0.05
+        self.stopped_gyro_deg = 5.0
+        self.stopped_count = 0
 
         self.bot_deg_prev = 0.
         self.bot_deg = 0.
@@ -147,6 +168,10 @@ class MicroBridge(Node):
         self.gyro_bias_rad = 0.06*pi/180
         self.neg_gyro_scale_factor = 1.005
         self.pos_gyro_scale_factor = 1.001
+        
+        self.bad_serial_count = 0
+        
+        self.mow_area_id = 0
         
         # original NXP mounted
         #self.gyro_bias_rad = 0.15*pi/180
@@ -216,6 +241,45 @@ class MicroBridge(Node):
                 
     def yawkf_callback(self, msg):
         self.bot_deg = msg.data
+        
+    def call_set_mow(self, mow_area_id):
+        client = self.create_client(SetInt, "set_mow_area")
+        while not client.wait_for_service(1.0):
+            self.get_logger().warn("Waiting for server set_mow_area")
+            
+        request = SetInt.Request()
+        request.data = mow_area_id
+        future = client.call_async(request) #call or call_async
+        future.add_done_callback(partial(self.call_set_mow_callback, mow_area=mow_area_id) ) # not a ros feature, just python future feature
+                    
+    def call_set_mow_callback(self, future, mow_area):
+        try:
+            response = future.result()
+            self.get_logger().info('response: %d' % (response.success))
+            if response.success:
+                self.mow_area_id = mow_area
+                self.get_logger().info('mow area %d' % (self.mow_area_id))
+        except Exception as e:
+            node.get_logger().error("Mow Area Service call failed %r" % (e,) )
+
+    def call_set_waypoint(self, wp_type_id):
+        client = self.create_client(SetInt, "set_waypoint")
+        while not client.wait_for_service(1.0):
+            self.get_logger().warn("Waiting for server set_waypoint")
+            
+        request = SetInt.Request()
+        request.data = wp_type_id
+        future = client.call_async(request) #call or call_async
+        future.add_done_callback(partial(self.call_set_waypoint_callback, wp_type=wp_type_id) ) # not a ros feature, just python future feature
+                    
+    def call_set_waypoint_callback(self, future, wp_type):
+        try:
+            response = future.result()
+            self.get_logger().info('response: %d' % (response.success))
+            if response.success:
+                self.get_logger().info('Waypoint Type: %d' % (wp_type))
+        except Exception as e:
+            node.get_logger().error("Waypoint Service call failed %r" % (e,) )
     
     def update_odom(self):
         t2 = self.get_clock().now().to_msg()
@@ -248,6 +312,7 @@ class MicroBridge(Node):
             s = self.micro.safe_read()
             if len(s) == 0:
                 delta_enc_left = 0
+                self.bad_serial_count += 1
             else:
                 delta_enc_left = int(s)
             s = self.micro.safe_read()
@@ -264,6 +329,7 @@ class MicroBridge(Node):
             #s = self.micro.safe_read()
             #micro_delta_yaw_deg = float(int(s))/1000. * self.micro_gyro_scale_factor
         except:
+            self.bad_serial_count += 1
             delta_enc_left = 0
             delta_enc_right = 0
             micro_gyro_z_deg = 0.0
@@ -274,6 +340,10 @@ class MicroBridge(Node):
                 print("Unexpected Error:", sys.exc_info()[0] )
         finally:
             a=0
+            
+        if self.bad_serial_count > 10:
+            self.bad_serial_count = 0
+            print("Bad Serial Count Limit 10 Reached")
             
         self.micro.flush()
             
@@ -317,6 +387,28 @@ class MicroBridge(Node):
         self.time_sum = self.time_sum + dt
         if(self.time_sum > 0.15):
             self.vx = self.dist_sum / self.time_sum
+            # TODO: PUT THIS IN A FUNCTION
+            if abs(self.vx) < self.stopped_speed and abs(micro_gyro_z_deg) < self.stopped_gyro_deg:
+                self.stopped_count += 1
+                self.micro.safe_write('A3/1/')
+                wp_type = -1
+                s = self.micro.safe_read()
+                if len(s) > 0:
+                    mow_area = int(s)
+                else:
+                    self.stopped_count = 0
+                
+                s = self.micro.safe_read()
+                if len(s) > 0:
+                    wp_type = int(s)
+                    if 1 <= wp_type and wp_type <= 2:
+                        print("call set waypoint. Type: %d" % (wp_type))
+                        self.call_set_waypoint(wp_type)
+
+                if wp_type == 3 or (not mow_area == self.mow_area_id):
+                    self.call_set_mow(mow_area)
+                
+            # END FUNCTION
             self.dist_sum = 0
             self.time_sum = 0
         
@@ -329,7 +421,7 @@ class MicroBridge(Node):
         self.tfs.transform.rotation.y = odom_quat[1]
         self.tfs.transform.rotation.z = odom_quat[2]
         self.tfs.transform.rotation.w = odom_quat[3]
-        self.odom_broadcaster.sendTransform(self.tfs)
+        #self.odom_broadcaster.sendTransform(self.tfs)
         
         odom = Odometry()
         odom.header.stamp = t2
@@ -360,7 +452,7 @@ class MicroBridge(Node):
         
         odom_in_msg = OdomInputs()
         odom_in_msg.header.stamp = t2
-        odom_in_msg.yaw_deg = self.micro_bot_deg
+        odom_in_msg.yaw_deg = dtheta_micro_gyro_deg #self.micro_bot_deg
         odom_in_msg.enc_left = delta_enc_left
         odom_in_msg.enc_right = delta_enc_right
         self.odomIn_pub.publish(odom_in_msg)
@@ -380,7 +472,7 @@ class MicroBridge(Node):
         else:
             roll_rad = self.roll_rad
             pitch_rad = self.pitch_rad
-            print('accx,y above 3 m/s^2')
+            #print('accx,y above 3 m/s^2')
         
         if abs(roll_rad) < 0.02:
             self.roll_rad = 0.9*self.roll_rad + 0.1*roll_rad
@@ -392,14 +484,14 @@ class MicroBridge(Node):
         else:
             self.pitch_rad = pitch_rad
                 
-        laser_quat = transformations.quaternion_from_euler(-self.roll_rad, -self.pitch_rad, pi) #- roll, -pitch b/c of 180 deg yaw
+        laser_quat = transformations.quaternion_from_euler(self.pitch_rad, self.roll_rad, -pi/2) #- roll, -pitch b/c of 180 deg yaw
         
         self.laser_tfs.header.stamp = t2
         self.laser_tfs.transform.rotation.x = laser_quat[0]
         self.laser_tfs.transform.rotation.y = laser_quat[1]
         self.laser_tfs.transform.rotation.z = laser_quat[2]
         self.laser_tfs.transform.rotation.w = laser_quat[3]
-        self.odom_broadcaster.sendTransform(self.laser_tfs)
+        #self.odom_broadcaster.sendTransform(self.laser_tfs)
         #####
         
         self.prev_time = t2
